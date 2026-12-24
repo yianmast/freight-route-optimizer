@@ -37,14 +37,35 @@ MAX_MATRIX_ROUTES_PER_REQUEST = 2400  # Stay below the service's 2,500-route mat
 MAX_MATRIX_SOURCE_ROWS = 25
 MAX_MULTISTOP_CORRIDOR_MILES = 30.0
 
-# These are the only fixed geographic locations in the application: the pool-point options.
-# The warehouse is entered by the user, and customer locations come from the uploaded file.
-POOL_POINTS = {
-    "Los Angeles, CA": (34.05, -118.24),
-    "Dallas, TX": (32.78, -96.80),
-    "Newark, NJ": (40.74, -74.17),
-    "Orlando, FL": (28.54, -81.38),
+# Destination regions. Customer locations are still obtained from uploaded ZIPs or
+# the synthetic ZIP catalog; only the candidate pool-point locations are configured here.
+REGIONS = {
+    "Midwest": {"IL", "IN", "MI", "OH", "WI", "MN", "IA", "MO", "ND", "SD", "NE", "KS"},
+    "Northeast": {"CT", "ME", "MA", "NH", "RI", "VT", "NJ", "NY", "PA"},
+    "Southeast": {"DE", "DC", "MD", "VA", "WV", "KY", "TN", "NC", "SC", "GA", "FL", "AL", "MS"},
+    "South Central": {"AR", "LA", "OK", "TX"},
+    "West": {"AK", "AZ", "CA", "CO", "HI", "ID", "MT", "NV", "NM", "OR", "UT", "WA", "WY"},
 }
+
+# Pool points are fixed/configured locations. The optimizer considers every pool point
+# in the selected destination region. A pool point may serve customer orders only when
+# the customer's state equals the pool point's state.
+POOL_POINTS = {
+    "Chicago, IL": {"latitude": 41.8781, "longitude": -87.6298, "state": "IL", "region": "Midwest"},
+    "Newark, NJ": {"latitude": 40.7357, "longitude": -74.1724, "state": "NJ", "region": "Northeast"},
+    "Orlando, FL": {"latitude": 28.5383, "longitude": -81.3792, "state": "FL", "region": "Southeast"},
+    "Dallas, TX": {"latitude": 32.7767, "longitude": -96.7970, "state": "TX", "region": "South Central"},
+    "Los Angeles, CA": {"latitude": 34.0522, "longitude": -118.2437, "state": "CA", "region": "West"},
+}
+
+
+def pool_points_for_region(region: str) -> dict:
+    """Return every configured pool point belonging to the selected region."""
+    return {
+        name: details.copy()
+        for name, details in POOL_POINTS.items()
+        if details["region"] == region
+    }
 
 
 def clean_zip(value) -> str:
@@ -229,7 +250,8 @@ def haversine_miles_to_point(
 def generate_synthetic_orders(
     number_of_orders: int,
     zip_catalog: pd.DataFrame,
-    pool_coords: tuple[float, float],
+    pool_points: dict,
+    region_states: Iterable[str],
     min_pool_distance_miles: float,
     selected_states: Iterable[str],
     min_pallets: int,
@@ -250,21 +272,41 @@ def generate_synthetic_orders(
         )
 
     eligible = zip_catalog.copy()
+    allowed_region_states = {str(state).upper() for state in region_states}
+    eligible = eligible[eligible["State"].isin(allowed_region_states)]
     states = sorted({str(state).upper() for state in selected_states if str(state).strip()})
     if states:
+        invalid_selected = sorted(set(states) - allowed_region_states)
+        if invalid_selected:
+            raise ValueError("Selected synthetic states are outside the destination region: " + ", ".join(invalid_selected))
         eligible = eligible[eligible["State"].isin(states)]
 
+    if not pool_points:
+        raise ValueError("No pool points are configured for the selected destination region.")
+    # Apply the pool-spacing filter only against a pool point in the customer's
+    # own state. A nearby pool point in another state cannot serve that customer.
     eligible = eligible.copy()
-    eligible["Distance_From_Pool_Miles"] = haversine_miles_to_point(eligible, pool_coords)
+    eligible["Distance_From_Same_State_Pool_Miles"] = np.inf
+    for pool_details in pool_points.values():
+        pool_state = str(pool_details["state"]).upper()
+        same_state_mask = eligible["State"].astype(str).str.upper().eq(pool_state)
+        if same_state_mask.any():
+            same_state_rows = eligible.loc[same_state_mask]
+            point = (float(pool_details["latitude"]), float(pool_details["longitude"]))
+            distances_to_pool = haversine_miles_to_point(same_state_rows, point)
+            current = eligible.loc[same_state_mask, "Distance_From_Same_State_Pool_Miles"].to_numpy()
+            eligible.loc[same_state_mask, "Distance_From_Same_State_Pool_Miles"] = np.minimum(
+                current, distances_to_pool
+            )
     eligible = eligible[
-        eligible["Distance_From_Pool_Miles"] >= float(min_pool_distance_miles)
+        eligible["Distance_From_Same_State_Pool_Miles"] >= float(min_pool_distance_miles)
     ].reset_index(drop=True)
 
     if len(eligible) < number_of_orders:
-        state_description = ", ".join(states) if states else "all states"
+        state_description = ", ".join(states) if states else ", ".join(sorted(allowed_region_states))
         raise ValueError(
             f"Only {len(eligible):,} unique ZIP codes meet the current geography settings "
-            f"({state_description}, at least {min_pool_distance_miles:.0f} miles from the pool point), "
+            f"({state_description}, at least {min_pool_distance_miles:.0f} miles from a same-state pool point where one exists), "
             f"but {number_of_orders:,} orders were requested. Select more states, lower the "
             "minimum pool distance, or reduce the order count."
         )
@@ -640,16 +682,20 @@ def optimize(
     maxstops: int,
     distances: list,
     origin: tuple[float, float],
-    pool_name: str,
-    pool: tuple[float, float],
+    pool_points: dict,
 ):
-    """Set-partitioning MILP over candidates priced with actual road-network miles."""
+    """Set-partitioning MILP with all regional pool points and same-state local delivery."""
     df = df.copy()
     n = len(df)
+    pool_names = list(pool_points)
+    pool_indices = {name: n + 1 + index for index, name in enumerate(pool_names)}
+    pool_coords = {
+        name: (float(details["latitude"]), float(details["longitude"]))
+        for name, details in pool_points.items()
+    }
     coords = [origin] + [
         (float(row.Latitude), float(row.Longitude)) for row in df.itertuples()
-    ] + [pool]
-    pool_index = n + 1
+    ] + [pool_coords[name] for name in pool_names]
     rng = np.random.default_rng(2027)
 
     baseline = []
@@ -732,44 +778,64 @@ def optimize(
                     route_order=route_order,
                 )
 
-    # Pool option: one road linehaul to the selected pool point + local LTL deliveries.
-    pool_name_short = pool_name
-    nearby = sorted(range(n), key=lambda j: distances[pool_index][j + 1])
-    linehaul_miles = distances[0][pool_index]
-    for i in range(n):
-        neighbors = sorted(
-            (j for j in nearby if j != i),
-            key=lambda j: distances[i + 1][j + 1],
-        )[: min(n - 1, 24)]
-        for trial in range(10):
-            order = neighbors.copy()
-            if trial:
-                rng.shuffle(order)
-            group = [i]
-            pallets = int(df.loc[i, "Pallets"])
-            for j in order:
-                proposed_pallets = pallets + int(df.loc[j, "Pallets"])
-                if proposed_pallets > 30:
-                    continue
-                group.append(j)
-                pallets = proposed_pallets
-                if len(group) >= 2:
-                    legs = [(origin, pool, "Pool linehaul")] + [
-                        (pool, coords[k + 1], "Pool local LTL") for k in group
-                    ]
-                    local_miles = sum(distances[pool_index][k + 1] for k in group)
-                    cost = tl(linehaul_miles) + sum(
-                        ltl(distances[pool_index][k + 1], df.loc[k, "Weight"])
-                        for k in group
-                    )
-                    add(
-                        "Pool via " + pool_name_short,
-                        group,
-                        cost,
-                        legs,
-                        1 + len(group),
-                        linehaul_miles + local_miles,
-                    )
+    # Pool option: evaluate every pool point in the selected region. Local LTL
+    # deliveries are strictly limited to customers in the pool point's own state.
+    for pool_name in pool_names:
+        pool_details = pool_points[pool_name]
+        pool_state = str(pool_details["state"]).upper()
+        pool = pool_coords[pool_name]
+        pool_index = pool_indices[pool_name]
+        eligible_customers = [
+            j for j in range(n)
+            if str(df.loc[j, "State"]).strip().upper() == pool_state
+        ]
+        if len(eligible_customers) < 2:
+            continue
+
+        nearby = sorted(
+            eligible_customers,
+            key=lambda j: distances[pool_index][j + 1],
+        )
+        linehaul_miles = distances[0][pool_index]
+        for i in eligible_customers:
+            neighbors = sorted(
+                (j for j in nearby if j != i),
+                key=lambda j: distances[i + 1][j + 1],
+            )[: min(len(eligible_customers) - 1, 24)]
+            for trial in range(10):
+                order = neighbors.copy()
+                if trial:
+                    rng.shuffle(order)
+                group = [i]
+                pallets = int(df.loc[i, "Pallets"])
+                for j in order:
+                    proposed_pallets = pallets + int(df.loc[j, "Pallets"])
+                    if proposed_pallets > 30:
+                        continue
+                    # Defensive state check: never allow an out-of-state local stop.
+                    if str(df.loc[j, "State"]).strip().upper() != pool_state:
+                        continue
+                    group.append(j)
+                    pallets = proposed_pallets
+                    if len(group) >= 2:
+                        legs = [(origin, pool, "Pool linehaul")] + [
+                            (pool, coords[k + 1], "Pool local LTL") for k in group
+                        ]
+                        local_miles = sum(
+                            distances[pool_index][k + 1] for k in group
+                        )
+                        cost = tl(linehaul_miles) + sum(
+                            ltl(distances[pool_index][k + 1], df.loc[k, "Weight"])
+                            for k in group
+                        )
+                        add(
+                            "Pool via " + pool_name,
+                            group,
+                            cost,
+                            legs,
+                            1 + len(group),
+                            linehaul_miles + local_miles,
+                        )
 
     # Binary set partitioning: cover each order exactly once, minimize total cost.
     m = len(candidates)
@@ -817,8 +883,8 @@ def optimize(
     return df, pd.DataFrame(routes), selected, result
 
 
-def route_map(df, selected, origin, origin_label, pool_name, pool):
-    """Show stop connections; distances used by the model are road-network distances."""
+def route_map(df, selected, origin, origin_label, pool_points):
+    """Show stop connections and all eligible pool points in the selected region."""
     fig = go.Figure()
     colors = {
         "LTL": "#16a34a",
@@ -857,17 +923,18 @@ def route_map(df, selected, origin, origin_label, pool_name, pool):
             name=f"Warehouse ({origin_label})",
         )
     )
-    fig.add_trace(
-        go.Scattergeo(
-            lon=[pool[1]],
-            lat=[pool[0]],
-            mode="markers+text",
-            marker=dict(size=12, color="#2563eb", symbol="diamond"),
-            text=[pool_name],
-            textposition="top center",
-            name="Pool point",
+    if pool_points:
+        fig.add_trace(
+            go.Scattergeo(
+                lon=[details["longitude"] for details in pool_points.values()],
+                lat=[details["latitude"] for details in pool_points.values()],
+                mode="markers+text",
+                marker=dict(size=12, color="#2563eb", symbol="diamond"),
+                text=list(pool_points.keys()),
+                textposition="top center",
+                name="Regional pool points",
+            )
         )
-    )
     city_labels = df["City"].fillna("").astype(str) + ", " + df["State"].fillna("").astype(str)
     fig.add_trace(
         go.Scattergeo(
@@ -927,9 +994,15 @@ with st.sidebar:
     warehouse_latitude = st.text_input("Exact warehouse latitude (optional)", value="")
     warehouse_longitude = st.text_input("Exact warehouse longitude (optional)", value="")
 
-    st.subheader("Pool point")
-    pool_name = st.selectbox("Pool point", list(POOL_POINTS.keys()), index=1)
-    pool_coords = POOL_POINTS[pool_name]
+    st.subheader("Destination region")
+    selected_region = st.selectbox("Shipping region", list(REGIONS.keys()), index=0)
+    region_states = REGIONS[selected_region]
+    available_pool_points = pool_points_for_region(selected_region)
+    st.caption(
+        "All configured pool points in this region will be evaluated: "
+        + ", ".join(available_pool_points)
+    )
+    st.caption("Pool-point local deliveries are restricted to customers in the same state as that pool point.")
 
 zip_catalog = None
 if source_mode == "Generate synthetic orders":
@@ -946,20 +1019,22 @@ with st.sidebar:
         synthetic_count = st.number_input(
             "Number of orders", min_value=1, max_value=150, value=90, step=5
         )
-        state_options = sorted(zip_catalog["State"].dropna().astype(str).unique().tolist())
+        state_options = sorted(
+            set(zip_catalog["State"].dropna().astype(str).str.upper().unique()) & region_states
+        )
         synthetic_states = st.multiselect(
-            "Limit customers to states (blank = nationwide)",
+            "Optionally narrow customers to states (blank = whole region)",
             options=state_options,
             default=[],
-            help="State options come from the GeoNames ZIP dataset; no city or ZIP list is hardcoded.",
+            help="Customers are always restricted to the selected five-state-group region.",
         )
         min_pool_distance = st.slider(
-            "Minimum distance from pool point (straight-line miles)",
+            "Minimum distance from same-state pool point (straight-line miles)",
             min_value=0,
             max_value=500,
             value=100,
             step=25,
-            help="Synthetic customer ZIP centroids closer than this distance to the selected pool point are excluded.",
+            help="For states with a configured pool point, synthetic ZIP centroids closer than this distance to that same-state pool point are excluded. States without a local pool point are not distance-filtered.",
         )
         col_a, col_b = st.columns(2)
         with col_a:
@@ -983,8 +1058,8 @@ with st.sidebar:
             "Random seed", min_value=0, max_value=2_147_483_647, value=42, step=1
         )
         st.caption(
-            "Customers are sampled from distinct real US ZIP codes. The pool-distance filter "
-            "uses straight-line distance; freight costing uses HeiGIT road distances."
+            "Customers are sampled from distinct real ZIP codes within the selected region. "
+            "Pool spacing uses same-state straight-line distance; freight costing uses HeiGIT road distances."
         )
 
     st.subheader("Routing")
@@ -1046,7 +1121,8 @@ try:
         raw_orders = generate_synthetic_orders(
             number_of_orders=int(synthetic_count),
             zip_catalog=zip_catalog,
-            pool_coords=pool_coords,
+            pool_points=available_pool_points,
+            region_states=region_states,
             min_pool_distance_miles=float(min_pool_distance),
             selected_states=synthetic_states,
             min_pallets=int(synthetic_min_pallets),
@@ -1062,6 +1138,14 @@ try:
 
     with st.spinner("Validating orders and resolving customer coordinates..."):
         orders = normalize_orders(raw_orders)
+        orders["State"] = orders["State"].astype(str).str.strip().str.upper()
+        outside_region = sorted(set(orders["State"]) - region_states)
+        if outside_region:
+            raise ValueError(
+                f"The selected region is {selected_region}, but the uploaded file contains "
+                f"orders from states outside that region: {', '.join(outside_region)}. "
+                "Choose the correct region or upload only orders for the selected region."
+            )
     origin, origin_label = geocode_warehouse(
         warehouse_zip,
         warehouse_latitude,
@@ -1071,10 +1155,13 @@ except Exception as exc:
     st.error(str(exc))
     st.stop()
 
-# Build the matrix order: warehouse, each customer row, then the selected pool point.
+# Build the matrix order: warehouse, each customer row, then every pool point in the region.
 coords_lat_lon = [origin] + [
     (float(row.Latitude), float(row.Longitude)) for row in orders.itertuples()
-] + [pool_coords]
+] + [
+    (float(details["latitude"]), float(details["longitude"]))
+    for details in available_pool_points.values()
+]
 location_count = len(coords_lat_lon)
 rows_per_request = max(
     1,
@@ -1104,8 +1191,7 @@ try:
             maxstops,
             distances,
             origin,
-            pool_name,
-            pool_coords,
+            available_pool_points,
         )
 except Exception as exc:
     st.error(str(exc))
@@ -1139,12 +1225,13 @@ with t1:
     )
 with t2:
     st.plotly_chart(
-        route_map(detail, selected, origin, origin_label, pool_name, pool_coords),
+        route_map(detail, selected, origin, origin_label, available_pool_points),
         use_container_width=True,
     )
     st.caption(
-        "Route mileage and optimization use HeiGIT road-network distances. Map lines connect the routed "
-        "stops schematically; they are not the detailed road geometry returned by turn-by-turn directions."
+        "Route mileage and optimization use HeiGIT road-network distances. All pool points in the selected "
+        "region are considered; pool-point local LTL legs only serve customers in that pool point's state. "
+        "Map lines connect stops schematically rather than showing detailed road geometry."
     )
 with t3:
     st.dataframe(detail, hide_index=True, use_container_width=True)
@@ -1158,9 +1245,9 @@ with t3:
 with t4:
     assumptions = f"""**Location and routing**  
 Customer ZIPs are geocoded with `pgeocode` using the GeoNames postal-code dataset.  
-Warehouse: **{origin_label}**. Pool point: **{pool_name}** (fixed pool-point coordinates).  
+Warehouse: **{origin_label}**. Destination region: **{selected_region}**. Eligible pool points: **{', '.join(available_pool_points)}**.  
 Road distances use HeiGIT/openrouteservice profile `{routing_profile}` and are converted from meters to miles. The directed road-distance matrix is cached for 24 hours. ZIP-centroid coordinates approximate a delivery area; provide exact customer/warehouse coordinates when available.
-Order source: **{source_description}**. Synthetic orders are sampled without replacement from the public GeoNames US ZIP dataset. The optional state filter is data-driven, and the minimum pool-point distance filter uses straight-line miles for sample distribution only. All freight-cost and route-feasibility distances use the HeiGIT road matrix.
+Order source: **{source_description}**. Customer orders are restricted to the selected destination region ({', '.join(sorted(region_states))}). Synthetic orders are sampled without replacement from the public GeoNames US ZIP dataset. The optional state filter is data-driven, and the minimum pool-point distance filter uses straight-line miles to a pool point in the customer's own state for sample distribution only. All freight-cost and route-feasibility distances use the HeiGIT road matrix.
 
 **Cost models**  
 LTL = `1.23 × (13 + 0.06 × road miles + 0.056 × weight in lb)`  
@@ -1168,8 +1255,8 @@ TL = `400 + 1.92686 × road miles`
 Partial TL = `80% × TL` for 9–18 pallets.  
 Direct LTL applies to **1–8 pallets**; direct TL applies to 19+ pallets, with additional trucks above 30.  
 Multistop TL = TL on total sequenced road miles + **$75 per additional delivery stop**. Every stop must satisfy the approximate **{MAX_MULTISTOP_CORRIDOR_MILES:.0f}-mile corridor** test based on road-distance detour excess; the farthest destination is last.  
-Pool = TL from warehouse to the selected pool point + LTL from the pool point to each customer; **no handling charge**.
+Pool = TL from warehouse to a configured pool point in the selected region + LTL from that pool point to each customer in the **same state as the pool point**; **no handling charge**. The optimizer evaluates every pool point in the selected region.
 
 **Optimization and limitations**  
-The MILP is a set-partitioning model over a bounded heuristic set of candidate routes, not an exhaustive vehicle-routing solver. It covers each order exactly once and minimizes estimated transportation cost. The candidate generator considers up to 24 nearby orders per seed order. No appointment windows, driver hours/HOS, fuel surcharges, backhauls, pool handling, or actual truck-specific dimensions/weight restrictions are modeled. HGV routing uses the general truck profile; ZIP centroids are not exact loading docks. Matrix road distances are profile-based network distances, not live traffic observations or guaranteed carrier routes. Solver time limit is 25 seconds with a 1.5% relative gap target."""
+The MILP is a set-partitioning model over a bounded heuristic set of candidate routes, not an exhaustive vehicle-routing solver. It covers each order exactly once and minimizes estimated transportation cost. The candidate generator considers up to 24 nearby orders per seed order. Pool-point local delivery is constrained to the pool point's state; cross-state pool distribution is prohibited. No appointment windows, driver hours/HOS, fuel surcharges, backhauls, pool handling, or actual truck-specific dimensions/weight restrictions are modeled. HGV routing uses the general truck profile; ZIP centroids are not exact loading docks. Matrix road distances are profile-based network distances, not live traffic observations or guaranteed carrier routes. Solver time limit is 25 seconds with a 1.5% relative gap target."""
     st.markdown(assumptions)
