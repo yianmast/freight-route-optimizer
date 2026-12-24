@@ -32,10 +32,13 @@ st.caption(
 )
 
 HEIGIT_MATRIX_URL = "https://api.heigit.org/openrouteservice/v2/matrix"
+HEIGIT_SNAP_URL = "https://api.heigit.org/openrouteservice/v2/snap"
 METERS_PER_MILE = 1609.344
 MAX_MATRIX_ROUTES_PER_REQUEST = 2400  # Stay below the service's 2,500-route matrix limit.
 MAX_MATRIX_SOURCE_ROWS = 25
 MAX_MULTISTOP_CORRIDOR_MILES = 30.0
+ZIP_CENTROID_SNAP_RADIUS_METERS = 5000
+EXACT_COORDINATE_SNAP_RADIUS_METERS = 350
 
 # Destination regions. Customer locations are still obtained from uploaded ZIPs or
 # the synthetic ZIP catalog; only the candidate pool-point locations are configured here.
@@ -333,6 +336,7 @@ def generate_synthetic_orders(
                 "State": str(location["State"]),
                 "Latitude": float(location["Latitude"]),
                 "Longitude": float(location["Longitude"]),
+                "Coordinate_Source": "ZIP centroid",
                 "Pallets": pallets,
                 "Weight": round(float(weight_per_pallet.sum()), 1),
                 "Cube": round(float(pallets * rng.uniform(45, 75)), 1),
@@ -363,6 +367,7 @@ def normalize_orders(raw: pd.DataFrame) -> pd.DataFrame:
         "order_id": "Order_ID",
         "latitude": "Latitude",
         "longitude": "Longitude",
+        "coordinate_source": "Coordinate_Source",
         "city": "City",
         "state": "State",
     }
@@ -486,6 +491,20 @@ def normalize_orders(raw: pd.DataFrame) -> pd.DataFrame:
     if invalid_coords.any():
         raise ValueError("Customer coordinates must be valid latitude/longitude values.")
 
+    # Preserve provenance so ZIP centroids can use a wider road-snap search radius,
+    # while customer-supplied dock coordinates use a conservative 350 m radius.
+    if "Coordinate_Source" not in df.columns:
+        df["Coordinate_Source"] = np.where(
+            missing_coordinates,
+            "ZIP centroid",
+            "Provided coordinates",
+        )
+    else:
+        blank_source = df["Coordinate_Source"].fillna("").astype(str).str.strip().eq("")
+        inferred_source = np.where(missing_coordinates, "ZIP centroid", "Provided coordinates")
+        df.loc[blank_source, "Coordinate_Source"] = inferred_source[blank_source.to_numpy()]
+        df["Coordinate_Source"] = df["Coordinate_Source"].fillna("ZIP centroid").astype(str)
+
     return df.reset_index(drop=True)
 
 
@@ -518,6 +537,100 @@ def geocode_warehouse(zip_code: str, latitude_text: str = "", longitude_text: st
 
 
 @st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
+def snap_locations_to_roads(
+    points_lat_lon: tuple[tuple[float, float], ...],
+    point_sources: tuple[str, ...],
+    api_key: str,
+    profile: str,
+) -> tuple[list, list]:
+    """Snap locations to the nearest routable road using HeiGIT's Snap API.
+
+    ZIP-centroid locations receive a wider search radius (5 km) because they
+    represent postal areas, not delivery docks. Supplied coordinates and the
+    configured warehouse/pool-point coordinates use a conservative 350 m radius.
+    Returns snapped [latitude, longitude] values and snap distances in meters.
+    """
+    if not api_key:
+        raise RuntimeError("HeiGIT API key is missing. Configure HEIGIT_API_KEY in Streamlit secrets.")
+    if len(points_lat_lon) != len(point_sources):
+        raise ValueError("Every routing coordinate must have a matching location source.")
+
+    snapped = [None] * len(points_lat_lon)
+    snap_distances = [None] * len(points_lat_lon)
+    groups = {
+        ZIP_CENTROID_SNAP_RADIUS_METERS: [],
+        EXACT_COORDINATE_SNAP_RADIUS_METERS: [],
+    }
+    for index, source in enumerate(point_sources):
+        radius = (
+            ZIP_CENTROID_SNAP_RADIUS_METERS
+            if str(source).strip().lower() == "zip centroid"
+            else EXACT_COORDINATE_SNAP_RADIUS_METERS
+        )
+        groups[radius].append(index)
+
+    session = requests.Session()
+    for radius, indices in groups.items():
+        if not indices:
+            continue
+        locations = [
+            [float(points_lat_lon[i][1]), float(points_lat_lon[i][0])]
+            for i in indices
+        ]
+        try:
+            response = session.post(
+                f"{HEIGIT_SNAP_URL}/{profile}",
+                json={"locations": locations, "radius": radius},
+                headers={
+                    "Authorization": api_key,
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+                timeout=(15, 120),
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Could not connect to HeiGIT Snap service: {exc}") from exc
+
+        if response.status_code == 401:
+            raise RuntimeError("HeiGIT rejected the API key (401) while snapping locations.")
+        if response.status_code == 403:
+            raise RuntimeError("HeiGIT denied the Snap request (403). Check account access and quota.")
+        if response.status_code == 429:
+            raise RuntimeError("HeiGIT Snap API rate limit reached (429). Wait for quota to reset.")
+        if response.status_code in (404, 405):
+            raise RuntimeError(
+                "HeiGIT's Snap endpoint is unavailable for this account or routing profile. "
+                "Use exact customer/warehouse coordinates close to a routable road, or check that "
+                "the Snap service is enabled in your HeiGIT API playground."
+            )
+        if not response.ok:
+            try:
+                detail = response.json().get("error", {}).get("message", response.text)
+            except ValueError:
+                detail = response.text
+            raise RuntimeError(f"HeiGIT Snap API returned HTTP {response.status_code}: {detail}")
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise RuntimeError("HeiGIT Snap API returned invalid JSON.") from exc
+        returned_locations = body.get("locations")
+        if returned_locations is None or len(returned_locations) != len(indices):
+            raise RuntimeError("HeiGIT Snap API returned an unexpected location list.")
+
+        for original_index, result in zip(indices, returned_locations):
+            if result is None:
+                continue
+            location = result.get("location")
+            if not isinstance(location, (list, tuple)) or len(location) != 2:
+                continue
+            snapped[original_index] = (float(location[1]), float(location[0]))
+            snap_distances[original_index] = float(result.get("snapped_distance", 0.0))
+
+    return snapped, snap_distances
+
+
+@st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
 def get_road_distance_matrix(
     points_lat_lon: tuple[tuple[float, float], ...],
     api_key: str,
@@ -536,7 +649,9 @@ def get_road_distance_matrix(
     # HeiGIT/OpenRouteService expects [longitude, latitude] coordinate pairs.
     locations = [[float(lon), float(lat)] for lat, lon in points_lat_lon]
     n_locations = len(locations)
-    matrix = np.full((n_locations, n_locations), np.nan, dtype=float)
+    # Unreachable directed pairs are retained as +inf. The optimizer can still
+    # use other finite pairs; only a warehouse-to-customer failure is fatal.
+    matrix = np.full((n_locations, n_locations), np.inf, dtype=float)
 
     rows_per_request = max(
         1,
@@ -600,14 +715,6 @@ def get_road_distance_matrix(
                 if meters is not None:
                     matrix[start + local_row, column] = float(meters) / METERS_PER_MILE
 
-    if not np.isfinite(matrix).all():
-        bad = np.argwhere(~np.isfinite(matrix))
-        row, column = bad[0]
-        raise RuntimeError(
-            "HeiGIT could not route between every location. The first unreachable pair is "
-            f"location {row + 1} to location {column + 1}. ZIP-centroid coordinates can be "
-            "too far from a routable road; provide exact customer/warehouse coordinates and retry."
-        )
     return matrix.tolist()
 
 
@@ -627,6 +734,10 @@ def build_multistop_route(group, distances, coords):
     a 30-mile off-corridor allowance using road-network distances.
     """
     origin_index = 0
+    # A candidate is feasible only if every directed leg used by the corridor
+    # test is routable for the selected road profile.
+    if any(not np.isfinite(distances[origin_index][k + 1]) for k in group):
+        return None
     endpoint = max(group, key=lambda k: distances[origin_index][k + 1])
     endpoint_index = endpoint + 1
     direct_to_endpoint = distances[origin_index][endpoint_index]
@@ -634,9 +745,12 @@ def build_multistop_route(group, distances, coords):
 
     for customer_index in group:
         matrix_index = customer_index + 1
+        onward = distances[matrix_index][endpoint_index]
+        if not np.isfinite(onward):
+            return None
         detour_excess = (
             distances[origin_index][matrix_index]
-            + distances[matrix_index][endpoint_index]
+            + onward
             - direct_to_endpoint
         )
         if detour_excess > max_detour_excess:
@@ -667,13 +781,16 @@ def build_multistop_route(group, distances, coords):
         route_order.insert(best_position, customer_index)
 
     path_indices = [origin_index] + [k + 1 for k in route_order]
+    leg_miles = [
+        distances[a][b] for a, b in zip(path_indices, path_indices[1:])
+    ]
+    if not all(np.isfinite(value) for value in leg_miles):
+        return None
     legs = [
         (coords[a], coords[b], "Multistop TL")
         for a, b in zip(path_indices, path_indices[1:])
     ]
-    total_miles = sum(
-        distances[a][b] for a, b in zip(path_indices, path_indices[1:])
-    )
+    total_miles = sum(leg_miles)
     return route_order, legs, total_miles
 
 
@@ -693,14 +810,24 @@ def optimize(
         name: (float(details["latitude"]), float(details["longitude"]))
         for name, details in pool_points.items()
     }
+    customer_lat_col = "Routing_Latitude" if "Routing_Latitude" in df.columns else "Latitude"
+    customer_lon_col = "Routing_Longitude" if "Routing_Longitude" in df.columns else "Longitude"
     coords = [origin] + [
-        (float(row.Latitude), float(row.Longitude)) for row in df.itertuples()
+        (float(getattr(row, customer_lat_col)), float(getattr(row, customer_lon_col)))
+        for row in df.itertuples()
     ] + [pool_coords[name] for name in pool_names]
     rng = np.random.default_rng(2027)
 
     baseline = []
+    unreachable_customers = []
     for i, row in df.iterrows():
         road_miles = distances[0][i + 1]
+        if not np.isfinite(road_miles):
+            unreachable_customers.append(
+                f"{row.Customer_Name} (ZIP {row.ZIP}, {row.State})"
+            )
+            baseline.append((np.inf, "Unroutable"))
+            continue
         pallets = int(row.Pallets)
         if pallets <= 8:
             baseline.append((ltl(road_miles, row.Weight), "LTL"))
@@ -708,6 +835,17 @@ def optimize(
             baseline.append((0.8 * tl(road_miles), "Partial TL"))
         else:
             baseline.append((math.ceil(pallets / 30) * tl(road_miles), "TL"))
+    if unreachable_customers:
+        raise RuntimeError(
+            "HeiGIT could not find a directed truck route from the warehouse to these customers: "
+            + "; ".join(unreachable_customers[:12])
+            + ("; ..." if len(unreachable_customers) > 12 else "")
+            + ". The app snapped the coordinates to nearby roads first. These locations may be "
+            "on a disconnected road network, outside the selected routing profile's coverage, "
+            "or require more accurate dock coordinates. Try the Car profile as a diagnostic, "
+            "or provide exact coordinates for the affected locations."
+        )
+
     df["Direct_Cost"] = [item[0] for item in baseline]
     df["Direct_Mode"] = [item[1] for item in baseline]
 
@@ -746,7 +884,10 @@ def optimize(
     # Multistop proposals: nearby customers, capacity, stop limit and road-detour corridor.
     for i in range(n):
         neighbors = sorted(
-            (j for j in range(n) if j != i),
+            (
+                j for j in range(n)
+                if j != i and np.isfinite(distances[i + 1][j + 1])
+            ),
             key=lambda j: distances[i + 1][j + 1],
         )[: min(n - 1, 24)]
         for trial in range(14):
@@ -785,9 +926,12 @@ def optimize(
         pool_state = str(pool_details["state"]).upper()
         pool = pool_coords[pool_name]
         pool_index = pool_indices[pool_name]
+        if not np.isfinite(distances[0][pool_index]):
+            continue
         eligible_customers = [
             j for j in range(n)
             if str(df.loc[j, "State"]).strip().upper() == pool_state
+            and np.isfinite(distances[pool_index][j + 1])
         ]
         if len(eligible_customers) < 2:
             continue
@@ -799,7 +943,10 @@ def optimize(
         linehaul_miles = distances[0][pool_index]
         for i in eligible_customers:
             neighbors = sorted(
-                (j for j in nearby if j != i),
+                (
+                    j for j in nearby
+                    if j != i and np.isfinite(distances[i + 1][j + 1])
+                ),
                 key=lambda j: distances[i + 1][j + 1],
             )[: min(len(eligible_customers) - 1, 24)]
             for trial in range(10):
@@ -938,8 +1085,8 @@ def route_map(df, selected, origin, origin_label, pool_points):
     city_labels = df["City"].fillna("").astype(str) + ", " + df["State"].fillna("").astype(str)
     fig.add_trace(
         go.Scattergeo(
-            lon=df["Longitude"],
-            lat=df["Latitude"],
+            lon=df["Routing_Longitude"] if "Routing_Longitude" in df.columns else df["Longitude"],
+            lat=df["Routing_Latitude"] if "Routing_Latitude" in df.columns else df["Latitude"],
             mode="markers",
             marker=dict(size=6, color="#111827", opacity=0.75),
             text=df["Customer_Name"] + " | " + city_labels + " | ZIP " + df["ZIP"],
@@ -1156,13 +1303,26 @@ except Exception as exc:
     st.stop()
 
 # Build the matrix order: warehouse, each customer row, then every pool point in the region.
-coords_lat_lon = [origin] + [
+original_coords_lat_lon = [origin] + [
     (float(row.Latitude), float(row.Longitude)) for row in orders.itertuples()
 ] + [
     (float(details["latitude"]), float(details["longitude"]))
     for details in available_pool_points.values()
 ]
-location_count = len(coords_lat_lon)
+location_labels = (
+    [f"Warehouse ({origin_label})"]
+    + [
+        f"{row.Customer_Name} · ZIP {row.ZIP} · {row.State}"
+        for row in orders.itertuples()
+    ]
+    + [f"Pool point: {name}" for name in available_pool_points]
+)
+coordinate_sources = (
+    ["ZIP centroid" if not (warehouse_latitude.strip() and warehouse_longitude.strip()) else "Provided coordinates"]
+    + orders["Coordinate_Source"].astype(str).tolist()
+    + ["Provided coordinates"] * len(available_pool_points)
+)
+location_count = len(original_coords_lat_lon)
 rows_per_request = max(
     1,
     min(MAX_MATRIX_SOURCE_ROWS, MAX_MATRIX_ROUTES_PER_REQUEST // location_count),
@@ -1177,21 +1337,109 @@ st.caption(
 
 try:
     with st.spinner(
-        f"Calculating HGV road distances for {location_count:,} locations. "
-        "First run can take longer; the matrix is cached for 24 hours..."
+        "Snapping ZIP centroids and exact coordinates to the nearest truck-routable roads..."
     ):
-        distances = get_road_distance_matrix(
-            tuple((float(lat), float(lon)) for lat, lon in coords_lat_lon),
+        snapped_coords, snap_distances_m = snap_locations_to_roads(
+            tuple((float(lat), float(lon)) for lat, lon in original_coords_lat_lon),
+            tuple(coordinate_sources),
             api_key,
             routing_profile,
         )
+
+    failed_snaps = [
+        f"{location_labels[i]} (search radius: "
+        f"{ZIP_CENTROID_SNAP_RADIUS_METERS if coordinate_sources[i] == 'ZIP centroid' else EXACT_COORDINATE_SNAP_RADIUS_METERS:,} m)"
+        for i, snapped in enumerate(snapped_coords)
+        if snapped is None
+    ]
+    if failed_snaps:
+        raise RuntimeError(
+            "HeiGIT could not snap these locations to a routable road: "
+            + "; ".join(failed_snaps[:10])
+            + ("; ..." if len(failed_snaps) > 10 else "")
+            + ". ZIP centroids were searched within 5 km; supplied/warehouse/pool coordinates "
+            "were searched within 350 m. Provide more accurate coordinates or check the selected profile."
+        )
+
+    snapped_coords_lat_lon = [tuple(point) for point in snapped_coords]
+    snap_miles = [float(distance or 0.0) / METERS_PER_MILE for distance in snap_distances_m]
+    snapped_origin = snapped_coords_lat_lon[0]
+    customer_start = 1
+    customer_end = customer_start + len(orders)
+    orders["Routing_Latitude"] = [point[0] for point in snapped_coords_lat_lon[customer_start:customer_end]]
+    orders["Routing_Longitude"] = [point[1] for point in snapped_coords_lat_lon[customer_start:customer_end]]
+    orders["Road_Snap_Miles"] = snap_miles[customer_start:customer_end]
+    orders["Routing_Location"] = np.where(
+        orders["Road_Snap_Miles"] > 0.01,
+        "Snapped to road",
+        "Near road",
+    )
+
+    # Use snapped road coordinates for all optimization and map calculations.
+    snapped_pool_points = {}
+    pool_start = customer_end
+    for pool_offset, (pool_name, details) in enumerate(available_pool_points.items()):
+        snapped_lat, snapped_lon = snapped_coords_lat_lon[pool_start + pool_offset]
+        snapped_pool_points[pool_name] = {
+            **details,
+            "latitude": float(snapped_lat),
+            "longitude": float(snapped_lon),
+            "road_snap_miles": snap_miles[pool_start + pool_offset],
+        }
+
+    st.caption(
+        f"Road snapping complete. ZIP-centroid search radius: {ZIP_CENTROID_SNAP_RADIUS_METERS / 1000:.1f} km; "
+        f"exact-location search radius: {EXACT_COORDINATE_SNAP_RADIUS_METERS} m."
+    )
+    large_adjustments = [
+        (location_labels[i], snap_miles[i])
+        for i in range(len(location_labels))
+        if snap_miles[i] > 0.25
+    ]
+    if large_adjustments:
+        with st.expander(f"Review {len(large_adjustments)} location(s) moved more than 0.25 miles to a road"):
+            st.dataframe(
+                pd.DataFrame(large_adjustments, columns=["Location", "Snap distance (miles)"]),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+    with st.spinner(
+        f"Calculating {routing_profile_label.lower()} road distances for {location_count:,} locations. "
+        "The directed matrix is cached for 24 hours..."
+    ):
+        distances = get_road_distance_matrix(
+            tuple((float(lat), float(lon)) for lat, lon in snapped_coords_lat_lon),
+            api_key,
+            routing_profile,
+        )
+    # Null matrix cells are retained as unavailable directed links (+inf). A missing
+    # customer-to-customer link only prevents that consolidation; it does not abort
+    # the entire solve. A missing warehouse-to-customer route is diagnosed in optimize().
+    matrix_array = np.asarray(distances, dtype=float)
+    unreachable_pair_count = int(np.isinf(matrix_array).sum())
+    if unreachable_pair_count:
+        st.warning(
+            f"HeiGIT returned {unreachable_pair_count:,} unreachable directed pairs. "
+            "The optimizer will exclude those links and continue where feasible. "
+            "If a warehouse-to-customer link is unavailable, that customer will be reported below."
+        )
+
     with st.spinner("Generating candidate freight routes and solving the MILP..."):
         detail, routes, selected, solver = optimize(
             orders,
             maxstops,
             distances,
-            origin,
-            available_pool_points,
+            snapped_origin,
+            snapped_pool_points,
+        )
+    origin = snapped_origin
+    available_pool_points = snapped_pool_points
+    origin_snap_miles = snap_miles[0]
+    if origin_snap_miles > 0.25:
+        st.warning(
+            f"The warehouse coordinate was moved {origin_snap_miles:.2f} miles to the nearest "
+            "truck-routable road. Verify the warehouse ZIP or enter exact dock coordinates."
         )
 except Exception as exc:
     st.error(str(exc))
@@ -1229,12 +1477,14 @@ with t2:
         use_container_width=True,
     )
     st.caption(
-        "Route mileage and optimization use HeiGIT road-network distances. All pool points in the selected "
-        "region are considered; pool-point local LTL legs only serve customers in that pool point's state. "
-        "Map lines connect stops schematically rather than showing detailed road geometry."
+        "Route mileage and optimization use HeiGIT road-network distances from snapped road coordinates. "
+        "All pool points in the selected region are considered; pool-point local LTL legs only serve customers "
+        "in that pool point's state. Map lines connect stops schematically rather than showing detailed road geometry."
     )
 with t3:
     st.dataframe(detail, hide_index=True, use_container_width=True)
+    if "Road_Snap_Miles" in detail.columns:
+        st.caption("Road_Snap_Miles shows the distance from the original customer coordinate to the nearest truck-routable road point.")
     st.download_button(
         "Download geocoded orders CSV",
         detail.to_csv(index=False).encode("utf-8"),
@@ -1246,7 +1496,7 @@ with t4:
     assumptions = f"""**Location and routing**  
 Customer ZIPs are geocoded with `pgeocode` using the GeoNames postal-code dataset.  
 Warehouse: **{origin_label}**. Destination region: **{selected_region}**. Eligible pool points: **{', '.join(available_pool_points)}**.  
-Road distances use HeiGIT/openrouteservice profile `{routing_profile}` and are converted from meters to miles. The directed road-distance matrix is cached for 24 hours. ZIP-centroid coordinates approximate a delivery area; provide exact customer/warehouse coordinates when available.
+Road distances use HeiGIT/openrouteservice profile `{routing_profile}` and are converted from meters to miles. Before matrix calculation, ZIP centroids are snapped to the nearest truck-routable road within 5 km; supplied customer/warehouse and configured pool-point coordinates use a 350 m snap radius. The customer table reports `Road_Snap_Miles`, the adjustment from the original coordinate to the road. The directed road-distance matrix is cached for 24 hours. ZIP-centroid coordinates approximate a delivery area; exact dock coordinates remain preferable.
 Order source: **{source_description}**. Customer orders are restricted to the selected destination region ({', '.join(sorted(region_states))}). Synthetic orders are sampled without replacement from the public GeoNames US ZIP dataset. The optional state filter is data-driven, and the minimum pool-point distance filter uses straight-line miles to a pool point in the customer's own state for sample distribution only. All freight-cost and route-feasibility distances use the HeiGIT road matrix.
 
 **Cost models**  
