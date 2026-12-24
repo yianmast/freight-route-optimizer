@@ -3,6 +3,9 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import plotly.express as px
+import plotly.graph_objects as go
+from scipy.optimize import milp, LinearConstraint, Bounds
+from scipy.sparse import lil_matrix
 
 st.set_page_config(page_title='Freight Route Optimizer', layout='wide')
 st.title('🚚 Chicago Freight Route Optimizer')
@@ -30,6 +33,7 @@ def generate(n,zone,low,avg,high,seed):
     rows=[]
     for i in range(n):
         city,state,zipc,lat,lon,_=places[int(rng.choice(len(places),p=weights))]
+        offset=int(rng.integers(0,12)); zipc=f'{min(99999,int(zipc)+offset):05d}'; lat+=float(rng.uniform(-.07,.07)); lon+=float(rng.uniform(-.07,.07))
         pallets=int(rng.integers(4,13))
         # Triangular distribution with user-selected mode (mean target is approximate).
         pw=rng.triangular(low,avg,high,size=pallets)
@@ -63,47 +67,82 @@ def direct(row):
     return math.ceil(p/30)*tl(d),'TL'
 
 def optimize(df,zone,maxstops):
-    df=df.copy(); baseline=[direct(r) for r in df.itertuples()];df['Direct_Cost']=[x[0] for x in baseline];df['Direct_Mode']=[x[1] for x in baseline]
-    assigned=set(); routes=[]; pool=POOLS[zone]; poolcoord=pool[1:]
-    # Candidate pool loads: linehaul TL to pool, then local LTL for each order.
-    # Candidate multistops: nearest-neighbor path, capacity 30 pallets, maxstops distinct delivery locations.
-    candidates=[]
+    """Set-partitioning MILP over a diverse, bounded collection of feasible routes."""
+    df=df.copy(); n=len(df)
+    baseline=[direct(r) for r in df.itertuples()]
+    df['Direct_Cost']=[x[0] for x in baseline];df['Direct_Mode']=[x[1] for x in baseline]
+    coords=[(float(r.Latitude),float(r.Longitude)) for r in df.itertuples()]
+    pool=POOLS[zone]; pc=pool[1:]; rng=np.random.default_rng(2027)
+    candidates=[]; seen=set()
+    def add(mode,group,cost,legs,stops):
+        key=(mode,tuple(sorted(group)))
+        if key in seen:return
+        seen.add(key)
+        candidates.append(dict(mode=mode,group=list(group),cost=float(cost),legs=legs,stops=stops))
     for i,r in df.iterrows():
-        if r.Pallets>30: continue
-        near=sorted([j for j,s in df.iterrows() if j!=i and s.Pallets<=30],key=lambda j:miles((r.Latitude,r.Longitude),(df.loc[j,'Latitude'],df.loc[j,'Longitude'])))
-        group=[i];capacity=float(r.Pallets);locations={(r.City,r.State,r.ZIP)}
-        for j in near:
-            s=df.loc[j];loc=(s.City,s.State,s.ZIP)
-            if capacity+s.Pallets<=30 and (loc in locations or len(locations)<maxstops):
-                group.append(j);capacity+=s.Pallets;locations.add(loc)
-        if len(group)>1:
-            remaining=set(group);pos=ORIGIN[1:];path=0;stops=[]
-            while remaining:
-                nxt=min(remaining,key=lambda j:miles(pos,(df.loc[j,'Latitude'],df.loc[j,'Longitude'])))
-                dest=(df.loc[nxt,'Latitude'],df.loc[nxt,'Longitude']);path+=miles(pos,dest);pos=dest;stops.append(nxt);remaining.remove(nxt)
-            nstops=len(locations);cost=tl(path)+75*max(0,nstops-1)
-            candidates.append(('Multistop TL',group,cost,path,nstops,' → '.join(dict.fromkeys(df.loc[j,'City'] for j in stops))))
-    # Pool point groups are built by proximity to pool and packed to capacity.
-    eligible=sorted(df.index,key=lambda j:miles(poolcoord,(df.loc[j,'Latitude'],df.loc[j,'Longitude'])))
-    for start in eligible:
-        group=[start];capacity=float(df.loc[start,'Pallets'])
-        if capacity>30:continue
-        for j in eligible:
-            if j!=start and capacity+df.loc[j,'Pallets']<=30:
-                group.append(j);capacity+=df.loc[j,'Pallets']
-        if len(group)>1:
-            dist=miles(ORIGIN[1:],poolcoord)
-            cost=tl(dist)+sum(ltl(miles(poolcoord,(df.loc[j,'Latitude'],df.loc[j,'Longitude'])),df.loc[j,'Weight']) for j in group)
-            candidates.append(('Pool via '+pool[0],group,cost,dist,1,pool[0]))
-    # Select disjoint candidates by savings; recalculate partial group costs is not allowed.
-    candidates.sort(key=lambda x:sum(df.loc[j,'Direct_Cost'] for j in x[1])-x[2],reverse=True)
-    for mode,group,cost,dist,stops,path in candidates:
-        saving=sum(df.loc[j,'Direct_Cost'] for j in group)-cost
-        if saving<=0 or any(j in assigned for j in group):continue
-        assigned.update(group);routes.append(dict(Mode=mode,Orders=len(group),Pallets=int(df.loc[group,'Pallets'].sum()),Miles=round(dist),Stops=stops,Cost=round(cost,2),Savings=round(saving,2),Route=path,Order_IDs=', '.join(df.loc[group,'Order_ID'].astype(str))))
-    for j,r in df.iterrows():
-        if j not in assigned:routes.append(dict(Mode=r.Direct_Mode,Orders=1,Pallets=int(r.Pallets),Miles=round(miles(ORIGIN[1:],(r.Latitude,r.Longitude))),Stops=1,Cost=round(r.Direct_Cost,2),Savings=0.,Route=r.City+', '+r.State,Order_IDs=str(r.Order_ID)))
-    return df,pd.DataFrame(routes)
+        add(r.Direct_Mode,[i],r.Direct_Cost,[(ORIGIN[1:],coords[i],r.Direct_Mode)],1)
+    # Nearest-neighbor and randomized neighborhood proposals. Each order is a separate customer stop.
+    for i in range(n):
+        neighbors=sorted((j for j in range(n) if j!=i),key=lambda j:miles(coords[i],coords[j]))[:min(n-1,24)]
+        for trial in range(14):
+            order=neighbors.copy()
+            if trial: rng.shuffle(order)
+            group=[i];pallets=float(df.loc[i,'Pallets'])
+            for j in order:
+                if len(group)>=maxstops:break
+                if pallets+df.loc[j,'Pallets']<=30:
+                    group.append(j);pallets+=float(df.loc[j,'Pallets'])
+                    if len(group)>=2:
+                        # nearest-neighbor path from warehouse
+                        remain=set(group);pos=ORIGIN[1:];legs=[];path=0
+                        while remain:
+                            k=min(remain,key=lambda x:miles(pos,coords[x]))
+                            path+=miles(pos,coords[k]);legs.append((pos,coords[k],'Multistop TL'));pos=coords[k];remain.remove(k)
+                        add('Multistop TL',group,tl(path)+75*(len(group)-1),legs,len(group))
+    # Pool linehaul plus individual local LTL legs; capacity constrained to 30 pallets.
+    nearby=sorted(range(n),key=lambda j:miles(pc,coords[j]))
+    for i in range(n):
+        neighbors=sorted((j for j in nearby if j!=i),key=lambda j:miles(coords[i],coords[j]))[:24]
+        for trial in range(10):
+            order=neighbors.copy()
+            if trial:rng.shuffle(order)
+            group=[i];pallets=float(df.loc[i,'Pallets'])
+            for j in order:
+                if pallets+df.loc[j,'Pallets']<=30:
+                    group.append(j);pallets+=float(df.loc[j,'Pallets'])
+                    if len(group)>=2:
+                        legs=[(ORIGIN[1:],pc,'Pool linehaul')]+[(pc,coords[k],'Pool local LTL') for k in group]
+                        cost=tl(miles(ORIGIN[1:],pc))+sum(ltl(miles(pc,coords[k]),df.loc[k,'Weight']) for k in group)
+                        add('Pool via '+pool[0],group,cost,legs,1+len(group))
+    # Binary set partitioning: cover each order exactly once, minimize total freight cost.
+    m=len(candidates); A=lil_matrix((n,m),dtype=float)
+    for k,c in enumerate(candidates):
+        for j in c['group']:A[j,k]=1
+    result=milp(c=np.array([c['cost'] for c in candidates]),integrality=np.ones(m),bounds=Bounds(np.zeros(m),np.ones(m)),constraints=LinearConstraint(A.tocsr(),np.ones(n),np.ones(n)),options={'time_limit':25,'mip_rel_gap':.015})
+    if result.x is None:raise RuntimeError('Optimization did not return a feasible plan. Try fewer orders.')
+    selected=[c for c,x in zip(candidates,result.x) if x>.5]
+    routes=[]
+    for k,c in enumerate(selected,1):
+        group=c['group']; legs=c['legs']; dist=sum(miles(a,b) for a,b,_ in legs if _!='Pool local LTL')
+        routes.append(dict(Route_ID=f'R{k:03}',Mode=c['mode'],Orders=len(group),Pallets=int(df.loc[group,'Pallets'].sum()),Miles=round(dist),Stops=c['stops'],Cost=round(c['cost'],2),Savings=round(sum(df.loc[group,'Direct_Cost'])-c['cost'],2),Route=' → '.join([str(df.loc[j,'City']) for j in group]),Order_IDs=', '.join(df.loc[group,'Order_ID'].astype(str))))
+    return df,pd.DataFrame(routes),selected,result
+
+def route_map(df,selected):
+    fig=go.Figure(); colors={'LTL':'#16a34a','Partial TL':'#f59e0b','TL':'#dc2626','Multistop TL':'#7c3aed','Pool linehaul':'#2563eb','Pool local LTL':'#06b6d4'}
+    shown=set()
+    for route in selected:
+        for a,b,mode in route['legs']:
+            color=colors[mode]; legend=mode not in shown;shown.add(mode)
+            fig.add_trace(go.Scattergeo(lon=[a[1],b[1]],lat=[a[0],b[0]],mode='lines',line=dict(width=2,color=color),name=mode,legendgroup=mode,showlegend=legend,hoverinfo='name'))
+            # Arrowhead at 75% of each route segment, oriented in screen-relative coordinates.
+            frac=.76; x=a[1]+frac*(b[1]-a[1]);y=a[0]+frac*(b[0]-a[0]);angle=np.degrees(np.arctan2(b[0]-a[0],(b[1]-a[1])*np.cos(np.radians(y))))
+            fig.add_trace(go.Scattergeo(lon=[x],lat=[y],mode='markers',marker=dict(symbol='triangle-up',size=8,color=color,angle=90-angle),showlegend=False,hoverinfo='skip'))
+    fig.add_trace(go.Scattergeo(lon=[ORIGIN[2]],lat=[ORIGIN[1]],mode='markers+text',marker=dict(size=15,color='black',symbol='star'),text=['Warehouse'],textposition='top center',name='Warehouse'))
+    fig.add_trace(go.Scattergeo(lon=[p[2] for p in POOLS.values()],lat=[p[1] for p in POOLS.values()],mode='markers+text',marker=dict(size=11,color='#2563eb',symbol='diamond'),text=[p[0] for p in POOLS.values()],textposition='top center',name='Pool points'))
+    fig.add_trace(go.Scattergeo(lon=df.Longitude,lat=df.Latitude,mode='markers',marker=dict(size=6,color='#111827',opacity=.7),text=df.Customer_Name+' | '+df.City+', '+df.State,hoverinfo='text',name='Customers'))
+    fig.update_geos(scope='usa',projection_type='albers usa',showland=True,landcolor='#f1f5f9',showsubunits=True,subunitcolor='#cbd5e1')
+    fig.update_layout(height=680,margin=dict(l=0,r=0,t=20,b=0),legend=dict(orientation='h',y=-.08))
+    return fig
 
 with st.sidebar:
     st.header('Scenario settings')
@@ -122,23 +161,27 @@ try:
         raw=pd.read_csv(file,dtype={'ZIP':str}) if file.name.lower().endswith('.csv') else pd.read_excel(file,dtype={'ZIP':str})
         orders=normalize(raw,zone)
     else: orders=generate(count,zone,low,avg,high,seed)
-    detail,routes=optimize(orders,zone,maxstops)
+    detail,routes,selected,solver=optimize(orders,zone,maxstops)
 except Exception as e:st.error(str(e));st.stop()
 base=detail.Direct_Cost.sum();total=routes.Cost.sum();saved=base-total
 c1,c2,c3,c4=st.columns(4)
 c1.metric('Orders',len(detail));c2.metric('Direct shipping',f'${base:,.0f}');c3.metric('Optimized estimate',f'${total:,.0f}');c4.metric('Estimated savings',f'${saved:,.0f}',f'{saved/base:.1%}' if base else None)
-t1,t2,t3=st.tabs(['Routes & savings','Orders & map','Assumptions'])
+t1,t2,t3,t4=st.tabs(['Routes & savings','Route map','Orders','Assumptions'])
 with t1:
     st.subheader('Recommended shipping plan')
+    st.caption(f'Optimization status: {solver.message}')
     st.dataframe(routes,hide_index=True,use_container_width=True)
     st.download_button('Download routing plan CSV',routes.to_csv(index=False).encode(),'routing_plan.csv','text/csv')
     chart=routes.groupby('Mode',as_index=False).agg(Cost=('Cost','sum'),Orders=('Orders','sum'))
     st.plotly_chart(px.bar(chart,x='Mode',y='Cost',color='Mode',title='Cost by selected shipping mode'),use_container_width=True)
 with t2:
+    st.plotly_chart(route_map(detail,selected),use_container_width=True)
+    st.caption('Arrows indicate approximate direction. Lines are schematic, not actual roads.')
+with t3:
     st.dataframe(detail,hide_index=True,use_container_width=True)
     st.download_button('Download orders CSV',detail.to_csv(index=False).encode(),'orders.csv','text/csv')
     st.map(detail.rename(columns={'Latitude':'lat','Longitude':'lon'})[['lat','lon','Pallets']],size='Pallets')
-with t3:
+with t4:
     st.markdown('''**Cost models**  
     LTL = `1.23 × (13 + 0.06 × miles + 0.056 × weight in lb)`  
     TL = `400 + 1.92686 × miles`  
@@ -147,4 +190,4 @@ with t3:
     Multistop TL = TL on total outbound path miles + **$75 per additional delivery stop** (first delivery included).  
     Pool = TL from Chicago to the zone pool + LTL from pool to each customer; **no handling charge**.  
     Distances use great-circle miles × **1.18 curvature factor**.  
-    **Limitations:** Greedy candidate generation, not a globally optimal vehicle-routing solver. No driver hours, appointment windows, truck weight/cube limits, fuel surcharges, backhauls, pool capacity, or exact road network. All orders are assigned once. Weight distribution is triangular with typical weight as its mode, not its exact mean. Uploaded locations must be in the selected zone and either match the built-in cities or provide coordinates.''')
+    **Limitations:** Mixed-integer set-partitioning over generated candidate routes, not an exhaustive vehicle-routing solver. No driver hours, appointment windows, truck weight/cube limits, fuel surcharges, backhauls, pool capacity, or exact road network. All orders are assigned once. Each customer order counts as a distinct multistop delivery, even at the same ZIP. Solver time limit 25 seconds, relative gap target 1.5%. Weight distribution is triangular with typical weight as its mode, not its exact mean. Uploaded locations must be in the selected zone and either match the built-in cities or provide coordinates.''')
