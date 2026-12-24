@@ -1,7 +1,9 @@
 import math
 import os
 import re
+from io import BytesIO
 from typing import Iterable
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
@@ -22,7 +24,7 @@ except ImportError:  # pragma: no cover - shown as a friendly Streamlit error be
 # Configuration
 # -----------------------------------------------------------------------------
 
-st.set_page_config(page_title="🍀Freight Route Optimizer", layout="wide")
+st.set_page_config(page_title="Freight Route Optimizer", layout="wide")
 st.title("🚚 Freight Route Optimizer")
 st.caption(
     "ZIP-based customer locations, road-network mileage from HeiGIT/openrouteservice, "
@@ -46,10 +48,15 @@ POOL_POINTS = {
 
 
 def clean_zip(value) -> str:
-    """Normalize ZIP/ZIP+4 values to a five-digit US ZIP string."""
+    """Normalize ZIP/ZIP+4 values and Excel-style numeric ZIPs to five digits."""
     if pd.isna(value):
         return ""
-    digits = re.sub(r"\D", "", str(value).strip())
+    raw = str(value).strip()
+    # Excel may serialize a ZIP as e.g. 1234.0; remove the decimal suffix first
+    # so the intended leading-zero ZIP becomes 01234 rather than 12340.
+    if re.fullmatch(r"\d+\.0+", raw):
+        raw = raw.split(".", 1)[0]
+    digits = re.sub(r"\D", "", raw)
     if not digits:
         return ""
     return digits[:5].zfill(5)
@@ -96,6 +103,196 @@ def get_record_value(record: dict, key: str, default=""):
     if pd.isna(value):
         return default
     return value
+
+
+@st.cache_data(ttl=30 * 24 * 60 * 60, show_spinner=False)
+def get_us_zip_catalog() -> pd.DataFrame:
+    """Download and cache the public GeoNames US ZIP-centroid dataset.
+
+    This deliberately uses the published dataset rather than pgeocode's private
+    internal attributes. pgeocode remains the ZIP lookup engine for uploaded rows;
+    this full catalog is only needed to sample valid ZIPs for synthetic orders.
+    """
+    geonames_columns = [
+        "country_code",
+        "postal_code",
+        "place_name",
+        "state_name",
+        "state_code",
+        "county_name",
+        "county_code",
+        "community_name",
+        "community_code",
+        "latitude",
+        "longitude",
+        "accuracy",
+    ]
+    sources = [
+        ("https://download.geonames.org/export/zip/US.zip", True),
+        ("https://symerio.github.io/postal-codes-data/data/geonames/us.txt", False),
+    ]
+    last_error = None
+    postal_data = None
+
+    for url, is_zip in sources:
+        try:
+            response = requests.get(url, timeout=(15, 90))
+            response.raise_for_status()
+            if is_zip:
+                with ZipFile(BytesIO(response.content)) as archive:
+                    member = next(
+                        name for name in archive.namelist()
+                        if name.lower().endswith("us.txt")
+                    )
+                    with archive.open(member) as source_file:
+                        postal_data = pd.read_csv(
+                            source_file,
+                            sep="\t",
+                            header=None,
+                            names=geonames_columns,
+                            dtype={"postal_code": str},
+                            keep_default_na=False,
+                        )
+            else:
+                postal_data = pd.read_csv(
+                    BytesIO(response.content),
+                    sep="\t",
+                    header=None,
+                    names=geonames_columns,
+                    dtype={"postal_code": str},
+                    keep_default_na=False,
+                )
+            break
+        except Exception as exc:
+            last_error = exc
+            postal_data = None
+
+    if postal_data is None:
+        raise RuntimeError(
+            "Could not download the GeoNames US ZIP dataset from the primary source "
+            "or its mirror. Check Streamlit's outbound internet access and try again. "
+            f"Last error: {last_error}"
+        )
+
+    catalog = postal_data[["postal_code", "place_name", "state_code", "latitude", "longitude"]].copy()
+    catalog["ZIP"] = catalog["postal_code"].map(clean_zip)
+    catalog["City"] = catalog["place_name"].fillna("").astype(str).str.strip()
+    catalog["State"] = catalog["state_code"].fillna("").astype(str).str.strip().str.upper()
+    catalog["Latitude"] = pd.to_numeric(catalog["latitude"], errors="coerce")
+    catalog["Longitude"] = pd.to_numeric(catalog["longitude"], errors="coerce")
+    catalog = catalog[
+        catalog["ZIP"].str.fullmatch(r"\d{5}", na=False)
+        & catalog["State"].ne("")
+        & catalog["Latitude"].between(-90, 90)
+        & catalog["Longitude"].between(-180, 180)
+    ]
+    # GeoNames can contain multiple locality rows for one ZIP. Use their average
+    # coordinates to create one representative ZIP centroid for sampling.
+    catalog = (
+        catalog.groupby("ZIP", as_index=False)
+        .agg(
+            City=("City", "first"),
+            State=("State", "first"),
+            Latitude=("Latitude", "mean"),
+            Longitude=("Longitude", "mean"),
+        )
+    )
+    if catalog.empty:
+        raise RuntimeError("The GeoNames US dataset did not contain usable ZIP-code coordinates.")
+    return catalog.reset_index(drop=True)
+
+
+def haversine_miles_to_point(
+    locations: pd.DataFrame,
+    point: tuple[float, float],
+) -> np.ndarray:
+    """Calculate straight-line miles for ZIP filtering only, not freight costing."""
+    earth_radius_miles = 3958.7613
+    lat1 = np.radians(locations["Latitude"].to_numpy(dtype=float))
+    lon1 = np.radians(locations["Longitude"].to_numpy(dtype=float))
+    lat2 = math.radians(float(point[0]))
+    lon2 = math.radians(float(point[1]))
+    delta_lat = lat1 - lat2
+    delta_lon = lon1 - lon2
+    a = (
+        np.sin(delta_lat / 2.0) ** 2
+        + np.cos(lat1) * math.cos(lat2) * np.sin(delta_lon / 2.0) ** 2
+    )
+    return 2.0 * earth_radius_miles * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+
+
+def generate_synthetic_orders(
+    number_of_orders: int,
+    zip_catalog: pd.DataFrame,
+    pool_coords: tuple[float, float],
+    min_pool_distance_miles: float,
+    selected_states: Iterable[str],
+    min_pallets: int,
+    max_pallets: int,
+    min_pallet_weight: float,
+    typical_pallet_weight: float,
+    max_pallet_weight: float,
+    seed: int,
+) -> pd.DataFrame:
+    """Generate reproducible orders at distinct, real US ZIP-code centroids."""
+    if number_of_orders < 1:
+        raise ValueError("Generate at least one synthetic order.")
+    if min_pallets < 1 or max_pallets < min_pallets or max_pallets > 30:
+        raise ValueError("Pallet settings must satisfy 1 ≤ minimum ≤ maximum ≤ 30.")
+    if not (0 < min_pallet_weight <= typical_pallet_weight <= max_pallet_weight):
+        raise ValueError(
+            "Pallet weights must satisfy minimum ≤ typical ≤ maximum, and all must be positive."
+        )
+
+    eligible = zip_catalog.copy()
+    states = sorted({str(state).upper() for state in selected_states if str(state).strip()})
+    if states:
+        eligible = eligible[eligible["State"].isin(states)]
+
+    eligible = eligible.copy()
+    eligible["Distance_From_Pool_Miles"] = haversine_miles_to_point(eligible, pool_coords)
+    eligible = eligible[
+        eligible["Distance_From_Pool_Miles"] >= float(min_pool_distance_miles)
+    ].reset_index(drop=True)
+
+    if len(eligible) < number_of_orders:
+        state_description = ", ".join(states) if states else "all states"
+        raise ValueError(
+            f"Only {len(eligible):,} unique ZIP codes meet the current geography settings "
+            f"({state_description}, at least {min_pool_distance_miles:.0f} miles from the pool point), "
+            f"but {number_of_orders:,} orders were requested. Select more states, lower the "
+            "minimum pool distance, or reduce the order count."
+        )
+
+    rng = np.random.default_rng(int(seed))
+    sampled_positions = rng.choice(len(eligible), size=number_of_orders, replace=False)
+    sampled = eligible.iloc[sampled_positions].reset_index(drop=True)
+    rows = []
+
+    for i, location in sampled.iterrows():
+        pallets = int(rng.integers(min_pallets, max_pallets + 1))
+        weight_per_pallet = rng.triangular(
+            min_pallet_weight,
+            typical_pallet_weight,
+            max_pallet_weight,
+            size=pallets,
+        )
+        rows.append(
+            {
+                "Order_ID": f"SYN-{i + 1:04d}",
+                "Customer_Name": f"Synthetic Customer {i + 1:04d}",
+                "ZIP": str(location["ZIP"]),
+                "City": str(location["City"]),
+                "State": str(location["State"]),
+                "Latitude": float(location["Latitude"]),
+                "Longitude": float(location["Longitude"]),
+                "Pallets": pallets,
+                "Weight": round(float(weight_per_pallet.sum()), 1),
+                "Cube": round(float(pallets * rng.uniform(45, 75)), 1),
+                "Cases": int(pallets * rng.integers(35, 86)),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def normalize_orders(raw: pd.DataFrame) -> pd.DataFrame:
@@ -189,9 +386,18 @@ def normalize_orders(raw: pd.DataFrame) -> pd.DataFrame:
         | ~np.isfinite(df["Latitude"])
         | ~np.isfinite(df["Longitude"])
     )
-    # Geocode all ZIPs to fill City/State too; only rows without exact coordinates
-    # depend on the returned latitude/longitude values.
-    zip_records = lookup_zip_records(tuple(sorted(set(df["ZIP"].tolist()))))
+    # Only query the ZIP dataset when coordinates, city, or state still need filling.
+    # Synthetic orders already carry real ZIP-centroid coordinates from this dataset.
+    needs_zip_lookup = (
+        missing_coordinates.any()
+        or df["City"].eq("").any()
+        or df["State"].eq("").any()
+    )
+    zip_records = (
+        lookup_zip_records(tuple(sorted(set(df["ZIP"].tolist()))))
+        if needs_zip_lookup
+        else {}
+    )
 
     unresolved = []
     for index in df.index:
@@ -703,14 +909,78 @@ def get_api_key() -> str:
 
 with st.sidebar:
     st.header("Scenario settings")
+    source_mode = st.radio(
+        "Order source",
+        ["Generate synthetic orders", "Upload customer file"],
+        index=0,
+    )
+
     st.subheader("Warehouse")
-    warehouse_zip = st.text_input("Warehouse ZIP code", value="", placeholder="e.g. 60617", max_chars=10)
+    warehouse_zip = st.text_input(
+        "Warehouse ZIP code", value="", placeholder="e.g. 60617", max_chars=10
+    )
     warehouse_latitude = st.text_input("Exact warehouse latitude (optional)", value="")
     warehouse_longitude = st.text_input("Exact warehouse longitude (optional)", value="")
 
     st.subheader("Pool point")
     pool_name = st.selectbox("Pool point", list(POOL_POINTS.keys()), index=1)
     pool_coords = POOL_POINTS[pool_name]
+
+zip_catalog = None
+if source_mode == "Generate synthetic orders":
+    try:
+        with st.spinner("Loading the US ZIP-code dataset for synthetic customers..."):
+            zip_catalog = get_us_zip_catalog()
+    except Exception as exc:
+        st.error(f"Could not load ZIP-code data for synthetic generation: {exc}")
+        st.stop()
+
+with st.sidebar:
+    if source_mode == "Generate synthetic orders":
+        st.subheader("Synthetic orders")
+        synthetic_count = st.number_input(
+            "Number of orders", min_value=1, max_value=150, value=90, step=5
+        )
+        state_options = sorted(zip_catalog["State"].dropna().astype(str).unique().tolist())
+        synthetic_states = st.multiselect(
+            "Limit customers to states (blank = nationwide)",
+            options=state_options,
+            default=[],
+            help="State options come from the GeoNames ZIP dataset; no city or ZIP list is hardcoded.",
+        )
+        min_pool_distance = st.slider(
+            "Minimum distance from pool point (straight-line miles)",
+            min_value=0,
+            max_value=500,
+            value=100,
+            step=25,
+            help="Synthetic customer ZIP centroids closer than this distance to the selected pool point are excluded.",
+        )
+        col_a, col_b = st.columns(2)
+        with col_a:
+            synthetic_min_pallets = st.number_input(
+                "Minimum pallets/order", min_value=1, max_value=30, value=4
+            )
+        with col_b:
+            synthetic_max_pallets = st.number_input(
+                "Maximum pallets/order", min_value=1, max_value=30, value=12
+            )
+        synthetic_min_weight = st.number_input(
+            "Minimum pallet weight (lb)", min_value=1.0, value=500.0, step=50.0
+        )
+        synthetic_typical_weight = st.number_input(
+            "Typical pallet weight (lb)", min_value=1.0, value=1100.0, step=50.0
+        )
+        synthetic_max_weight = st.number_input(
+            "Maximum pallet weight (lb)", min_value=1.0, value=1800.0, step=50.0
+        )
+        synthetic_seed = st.number_input(
+            "Random seed", min_value=0, max_value=2_147_483_647, value=42, step=1
+        )
+        st.caption(
+            "Customers are sampled from distinct real US ZIP codes. The pool-distance filter "
+            "uses straight-line distance; freight costing uses HeiGIT road distances."
+        )
 
     st.subheader("Routing")
     routing_profile_label = st.selectbox(
@@ -721,13 +991,21 @@ with st.sidebar:
     )
     routing_profile = "driving-hgv" if routing_profile_label == "Truck (HGV)" else "driving-car"
     maxstops = st.slider("Maximum delivery stops per multistop truckload", 1, 10, 4)
-    st.caption("Multistop corridor allowance: 30 road-network miles off the warehouse-to-farthest-stop corridor (detour-excess test).")
+    st.caption(
+        "Multistop corridor allowance: 30 road-network miles off the warehouse-to-farthest-stop corridor (detour-excess test)."
+    )
 
-uploaded_file = st.file_uploader(
-    "Upload customer orders (CSV or Excel)",
-    type=["csv", "xlsx"],
-    help="Customer ZIP codes are geocoded automatically. Exact customer coordinates can be supplied to override ZIP centroids.",
-)
+st.subheader("Order data")
+if source_mode == "Upload customer file":
+    uploaded_file = st.file_uploader(
+        "Upload customer orders (CSV or Excel)",
+        type=["csv", "xlsx"],
+        help="Required: Customer_Name, ZIP, Weight, Pallets, Cube and Cases. Exact customer coordinates are optional.",
+    )
+else:
+    uploaded_file = None
+    st.caption("Synthetic customer orders will be generated from the real US ZIP-code dataset using the settings in the sidebar.")
+
 template = pd.DataFrame(
     columns=[
         "Order_ID", "Customer_Name", "ZIP", "Weight", "Pallets", "Cube", "Cases",
@@ -741,13 +1019,6 @@ st.download_button(
     mime="text/csv",
 )
 
-if uploaded_file is None:
-    st.info(
-        "Upload an order file to start. Required columns: Customer_Name, ZIP, Weight, Pallets, Cube and Cases. "
-        "City, State, Order_ID, Latitude and Longitude are optional."
-    )
-    st.stop()
-
 api_key = get_api_key()
 if not api_key:
     st.error(
@@ -757,8 +1028,34 @@ if not api_key:
     st.stop()
 
 try:
-    raw_orders = read_upload(uploaded_file)
-    with st.spinner("Validating orders and geocoding ZIP codes..."):
+    if source_mode == "Upload customer file":
+        if uploaded_file is None:
+            st.info(
+                "Upload an order file to start. Required columns: Customer_Name, ZIP, Weight, "
+                "Pallets, Cube and Cases. City, State, Order_ID, Latitude and Longitude are optional."
+            )
+            st.stop()
+        raw_orders = read_upload(uploaded_file)
+        source_description = f"Uploaded file: {uploaded_file.name}"
+    else:
+        raw_orders = generate_synthetic_orders(
+            number_of_orders=int(synthetic_count),
+            zip_catalog=zip_catalog,
+            pool_coords=pool_coords,
+            min_pool_distance_miles=float(min_pool_distance),
+            selected_states=synthetic_states,
+            min_pallets=int(synthetic_min_pallets),
+            max_pallets=int(synthetic_max_pallets),
+            min_pallet_weight=float(synthetic_min_weight),
+            typical_pallet_weight=float(synthetic_typical_weight),
+            max_pallet_weight=float(synthetic_max_weight),
+            seed=int(synthetic_seed),
+        )
+        source_description = (
+            f"Synthetic data · {len(raw_orders):,} orders · seed {int(synthetic_seed)}"
+        )
+
+    with st.spinner("Validating orders and resolving customer coordinates..."):
         orders = normalize_orders(raw_orders)
     origin, origin_label = geocode_warehouse(
         warehouse_zip,
@@ -781,7 +1078,7 @@ rows_per_request = max(
 request_count = math.ceil(location_count / rows_per_request)
 
 st.caption(
-    f"{len(orders):,} orders · {location_count:,} routed locations · "
+    f"{source_description} · {len(orders):,} orders · {location_count:,} routed locations · "
     f"approximately {location_count * location_count:,} directed road pairs across "
     f"{request_count:,} HeiGIT Matrix request(s)."
 )
@@ -858,6 +1155,7 @@ with t4:
 Customer ZIPs are geocoded with `pgeocode` using the GeoNames postal-code dataset.  
 Warehouse: **{origin_label}**. Pool point: **{pool_name}** (fixed pool-point coordinates).  
 Road distances use HeiGIT/openrouteservice profile `{routing_profile}` and are converted from meters to miles. The directed road-distance matrix is cached for 24 hours. ZIP-centroid coordinates approximate a delivery area; provide exact customer/warehouse coordinates when available.
+Order source: **{source_description}**. Synthetic orders are sampled without replacement from the public GeoNames US ZIP dataset. The optional state filter is data-driven, and the minimum pool-point distance filter uses straight-line miles for sample distribution only. All freight-cost and route-feasibility distances use the HeiGIT road matrix.
 
 **Cost models**  
 LTL = `1.23 × (13 + 0.06 × road miles + 0.056 × weight in lb)`  
