@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - shown as a friendly Streamlit error be
 # Configuration
 # -----------------------------------------------------------------------------
 
-st.set_page_config(page_title="Freight Route Optimizer", layout="wide")
+st.set_page_config(page_title="🍀Freight Route Optimizer", layout="wide")
 st.title("🚚 Freight Route Optimizer")
 st.caption(
     "ZIP-based customer locations, road-network mileage from HeiGIT/openrouteservice, "
