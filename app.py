@@ -92,10 +92,15 @@ def lookup_zip_records(zip_codes: Iterable[str]) -> dict:
     lookup = geocode_zip_codes(unique_zips)
     if lookup.empty:
         return {}
-    return {
-        row["postal_code"]: row._asdict()
-        for row in lookup.itertuples(index=False)
-    }
+    # Convert to dictionaries before indexing. ``itertuples()`` yields tuples,
+    # so string-key access such as row["postal_code"] raises:
+    # "tuple indices must be integers or slices, not str".
+    records = {}
+    for record in lookup.to_dict(orient="records"):
+        zip_code = clean_zip(record.get("postal_code", ""))
+        if zip_code:
+            records[zip_code] = record
+    return records
 
 
 def get_record_value(record: dict, key: str, default=""):
